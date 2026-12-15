@@ -1,0 +1,41 @@
+{
+  "name": "distributed-job-system",
+  "version": "1.0.0",
+  "description": "Distributed Job Queue & Task Processing System - University Mini Project",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "db:up": "docker-compose up -d postgres",
+    "db:down": "docker-compose down",
+    "db:migrate": "cd apps/api && npx prisma migrate deploy",
+    "db:migrate:dev": "cd apps/api && npx prisma migrate dev",
+    "db:reset": "cd apps/api && npx prisma migrate reset --force",
+    "db:seed": "cd apps/api && npx tsx src/database/seed.ts",
+    "db:studio": "cd apps/api && npx prisma studio",
+    "build:shared": "cd packages/shared && npm run build",
+    "build:api": "cd apps/api && npm run build",
+    "build:worker": "cd apps/worker && npm run build",
+    "build:web": "cd apps/web && npm run build",
+    "build": "npm run build:shared && npm run build:api && npm run build:worker && npm run build:web",
+    "dev:api": "cd apps/api && npm run dev",
+    "dev:web": "cd apps/web && npm run dev",
+    "dev:worker": "cd apps/worker && npm run dev",
+    "dev": "npm run db:up && concurrently \"npm run dev:api\" \"npm run dev:web\"",
+    "demo": "npx tsx scripts/demo.ts",
+    "test": "npm run test:unit && npm run test:integration",
+    "test:unit": "cd apps/api && npx vitest run tests/unit",
+    "test:integration": "cd apps/api && npx vitest run tests/integration",
+    "test:all": "cd apps/api && npx vitest run",
+    "worker": "cd apps/worker && npm run start",
+    "lint": "eslint apps packages --ext .ts,.tsx",
+    "clean": "rimraf apps/*/dist apps/*/node_modules packages/*/dist node_modules"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0",
+    "typescript": "^5.7.2",
+    "rimraf": "^6.0.1"
+  }
+}

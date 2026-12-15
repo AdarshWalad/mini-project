@@ -1,0 +1,425 @@
+// Prisma Schema for Distributed Job Queue & Task Processing System
+// PostgreSQL backend
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// E1 — Job Queue & Dispatch Engine Tables
+// ============================================================
+
+// Persistent task queue entries
+model QueueJob {
+  id              String   @id @default(uuid())
+  taskId          String   @map("task_id")
+  taskType        String   @map("task_type")
+  payload         Json
+  priority        Int      @default(5)
+  attemptNumber   Int      @default(1) @map("attempt_number")
+  idempotencyKey  String   @map("idempotency_key")
+  correlationId   String   @map("correlation_id")
+  status          QueueJobStatus @default(WAITING)
+  availableAt     DateTime @default(now()) @map("available_at")
+  claimedAt       DateTime? @map("claimed_at")
+  claimedBy       String?  @map("claimed_by")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  assignments TaskAssignment[]
+
+  @@unique([taskId, attemptNumber], name: "uq_queue_task_attempt")
+  @@index([status, availableAt, priority], name: "idx_queue_dispatch")
+  @@index([taskId], name: "idx_queue_task_id")
+  @@map("queue_jobs")
+}
+
+enum QueueJobStatus {
+  WAITING
+  CLAIMED
+  DISPATCHED
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+// Task assignments tracking
+model TaskAssignment {
+  id               String   @id @default(uuid())
+  taskId           String   @map("task_id")
+  workerId         String   @map("worker_id")
+  queueJobId       String   @map("queue_job_id")
+  attemptNumber    Int      @map("attempt_number")
+  correlationId    String   @map("correlation_id")
+  status           AssignmentStatus @default(ASSIGNED)
+  assignedAt       DateTime @default(now()) @map("assigned_at")
+  acknowledgedAt   DateTime? @map("acknowledged_at")
+  completedAt      DateTime? @map("completed_at")
+  leaseExpiresAt   DateTime @map("lease_expires_at")
+  leaseRenewedAt   DateTime? @map("lease_renewed_at")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  queueJob QueueJob @relation(fields: [queueJobId], references: [id])
+  workerDeliveries WorkerDelivery[]
+
+  @@unique([taskId, attemptNumber], name: "uq_assignment_task_attempt")
+  @@index([workerId, status], name: "idx_assignment_worker")
+  @@index([status, leaseExpiresAt], name: "idx_assignment_lease")
+  @@map("task_assignments")
+}
+
+enum AssignmentStatus {
+  ASSIGNED
+  DISPATCHED
+  ACKNOWLEDGED
+  RUNNING
+  COMPLETED
+  FAILED
+  EXPIRED
+  CANCELLED
+}
+
+// Worker delivery records for at-least-once delivery tracking
+model WorkerDelivery {
+  id              String   @id @default(uuid())
+  assignmentId    String   @map("assignment_id")
+  workerId        String   @map("worker_id")
+  taskId          String   @map("task_id")
+  deliveredAt     DateTime @default(now()) @map("delivered_at")
+  acknowledgedAt  DateTime? @map("acknowledged_at")
+  completedAt     DateTime? @map("completed_at")
+  status          DeliveryStatus @default(PENDING)
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  assignment TaskAssignment @relation(fields: [assignmentId], references: [id])
+
+  @@index([assignmentId], name: "idx_delivery_assignment")
+  @@index([workerId, status], name: "idx_delivery_worker")
+  @@map("worker_deliveries")
+}
+
+enum DeliveryStatus {
+  PENDING
+  ACKNOWLEDGED
+  COMPLETED
+  FAILED
+  EXPIRED
+}
+
+// Idempotency keys for task submissions
+model TaskSubmissionIdempotency {
+  idempotencyKey  String   @id @map("idempotency_key")
+  taskId          String   @map("task_id")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  @@map("task_submission_idempotency")
+}
+
+// Re-queue requests from E3
+model RequeueRequest {
+  id              String   @id @default(uuid())
+  taskId          String   @map("task_id")
+  attemptNumber   Int      @map("attempt_number")
+  idempotencyKey  String   @unique @map("idempotency_key")
+  reason          String?
+  availableAt     DateTime @map("available_at")
+  status          RequeueStatus @default(PENDING)
+  processedAt     DateTime? @map("processed_at")
+  correlationId   String   @map("correlation_id")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  @@index([taskId], name: "idx_requeue_task")
+  @@map("requeue_requests")
+}
+
+enum RequeueStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  DUPLICATE
+}
+
+// ============================================================
+// E2 — Worker Coordination Engine Tables
+// ============================================================
+
+// Worker registry
+model Worker {
+  id                 String   @id
+  name               String
+  status             WorkerStatus @default(AVAILABLE)
+  concurrencyLimit   Int      @default(3) @map("concurrency_limit")
+  currentAssignments Int      @default(0) @map("current_assignments")
+  registeredAt       DateTime @default(now()) @map("registered_at")
+  lastHeartbeatAt    DateTime @default(now()) @map("last_heartbeat_at")
+  disconnectedAt     DateTime? @map("disconnected_at")
+  metadata           Json?
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  reservations WorkerReservation[]
+  events       WorkerEvent[]
+
+  @@map("workers")
+}
+
+enum WorkerStatus {
+  AVAILABLE
+  BUSY
+  UNAVAILABLE
+  DISCONNECTED
+}
+
+// Worker capacity reservations
+model WorkerReservation {
+  id            String   @id @default(uuid())
+  workerId      String   @map("worker_id")
+  assignmentId  String   @unique @map("assignment_id")
+  status        ReservationStatus @default(ACTIVE)
+  createdAt     DateTime @default(now()) @map("created_at")
+  releasedAt    DateTime? @map("released_at")
+
+  worker Worker @relation(fields: [workerId], references: [id])
+
+  @@index([workerId, status], name: "idx_reservation_worker")
+  @@map("worker_reservations")
+}
+
+enum ReservationStatus {
+  ACTIVE
+  RELEASED
+  EXPIRED
+}
+
+// Worker lifecycle events
+model WorkerEvent {
+  id          String   @id @default(uuid())
+  workerId    String   @map("worker_id")
+  eventType   String   @map("event_type")
+  payload     Json?
+  correlationId String? @map("correlation_id")
+  publishedToE3 Boolean @default(false) @map("published_to_e3")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  worker Worker @relation(fields: [workerId], references: [id])
+
+  @@index([workerId], name: "idx_worker_event_worker")
+  @@index([publishedToE3], name: "idx_worker_event_published")
+  @@map("worker_events")
+}
+
+// ============================================================
+// E3 — Failure Recovery Engine Tables
+// ============================================================
+
+// Recovery processing records
+model RecoveryRecord {
+  id              String   @id @default(uuid())
+  eventId         String   @unique @map("event_id")
+  taskId          String   @map("task_id")
+  workerId        String?  @map("worker_id")
+  assignmentId    String?  @map("assignment_id")
+  failedAttempt   Int      @map("failed_attempt")
+  idempotencyKey  String   @unique @map("idempotency_key")
+  outcome         RecoveryOutcome?
+  nextAttempt     Int?     @map("next_attempt")
+  delayMs         Int?     @map("delay_ms")
+  availableAt     DateTime? @map("available_at")
+  failureCode     String?  @map("failure_code")
+  failureMessage  String?  @map("failure_message")
+  retryable       Boolean?
+  state           RecoveryState @default(PENDING)
+  reason          String?
+  correlationId   String?  @map("correlation_id")
+  lastError       String?  @map("last_error")
+  processedAt     DateTime? @map("processed_at")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  @@index([taskId], name: "idx_recovery_task")
+  @@index([state], name: "idx_recovery_state")
+  @@map("recovery_records")
+}
+
+enum RecoveryOutcome {
+  REQUEUED
+  TERMINAL_FAILURE
+  ALREADY_COMPLETED
+  DUPLICATE_EVENT
+  RECOVERY_ERROR
+  SKIPPED_INELIGIBLE
+}
+
+enum RecoveryState {
+  PENDING
+  PROCESSING
+  COMMITTED
+  FAILED
+}
+
+// Recovery event inbox (for deduplication)
+model RecoveryEventInbox {
+  eventId     String   @id @map("event_id")
+  eventType   String   @map("event_type")
+  taskId      String?  @map("task_id")
+  workerId    String?  @map("worker_id")
+  receivedAt  DateTime @default(now()) @map("received_at")
+  processed   Boolean  @default(false)
+
+  @@index([processed], name: "idx_inbox_processed")
+  @@map("recovery_event_inbox")
+}
+
+// Recovery history / audit log
+model RecoveryHistory {
+  id            String   @id @default(uuid())
+  recoveryId    String   @map("recovery_id")
+  taskId        String   @map("task_id")
+  workerId      String?  @map("worker_id")
+  failedAttempt Int      @map("failed_attempt")
+  outcome       String
+  reason        String?
+  correlationId String?  @map("correlation_id")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  @@index([taskId], name: "idx_recovery_history_task")
+  @@map("recovery_history")
+}
+
+// ============================================================
+// E4 — Result & Status Engine Tables
+// ============================================================
+
+// Authoritative task records
+model Task {
+  id              String     @id
+  taskType        String     @map("task_type")
+  payload         Json
+  priority        Int        @default(5)
+  status          TaskStatus @default(WAITING)
+  correlationId   String     @map("correlation_id")
+  idempotencyKey  String     @map("idempotency_key")
+  currentAttempt  Int        @default(1) @map("current_attempt")
+  workerId        String?    @map("worker_id")
+  assignmentId    String?    @map("assignment_id")
+  submittedAt     DateTime   @default(now()) @map("submitted_at")
+  startedAt       DateTime?  @map("started_at")
+  completedAt     DateTime?  @map("completed_at")
+  failedAt        DateTime?  @map("failed_at")
+  createdAt       DateTime   @default(now()) @map("created_at")
+  updatedAt       DateTime   @updatedAt @map("updated_at")
+
+  attempts        TaskAttempt[]
+  result          TaskResult?
+  processedEvents ProcessedEvent[]
+
+  @@index([status], name: "idx_task_status")
+  @@index([correlationId], name: "idx_task_correlation")
+  @@map("tasks")
+}
+
+enum TaskStatus {
+  WAITING
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+// Task execution attempts
+model TaskAttempt {
+  id              String        @id @default(uuid())
+  taskId          String        @map("task_id")
+  attemptNumber   Int           @map("attempt_number")
+  assignmentId    String        @map("assignment_id")
+  workerId        String        @map("worker_id")
+  status          AttemptStatus @default(RUNNING)
+  startedAt       DateTime      @default(now()) @map("started_at")
+  completedAt     DateTime?     @map("completed_at")
+  durationMs      Int?          @map("duration_ms")
+  failureCode     String?       @map("failure_code")
+  failureMessage  String?       @map("failure_message")
+  resultSnapshot  Json?         @map("result_snapshot")
+  createdAt       DateTime      @default(now()) @map("created_at")
+  updatedAt       DateTime      @updatedAt @map("updated_at")
+
+  task Task @relation(fields: [taskId], references: [id])
+
+  @@unique([taskId, attemptNumber], name: "uq_attempt_task_number")
+  @@index([taskId], name: "idx_attempt_task")
+  @@index([assignmentId], name: "idx_attempt_assignment")
+  @@map("task_attempts")
+}
+
+enum AttemptStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+// Task results (authoritative final result)
+model TaskResult {
+  id              String   @id @default(uuid())
+  taskId          String   @unique @map("task_id")
+  assignmentId    String   @map("assignment_id")
+  workerId        String   @map("worker_id")
+  attemptNumber   Int      @map("attempt_number")
+  output          Json
+  startedAt       DateTime @map("started_at")
+  completedAt     DateTime @default(now()) @map("completed_at")
+  durationMs      Int      @map("duration_ms")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  task Task @relation(fields: [taskId], references: [id])
+
+  @@map("task_results")
+}
+
+// Processed events deduplication for E4
+model ProcessedEvent {
+  eventId     String   @id @map("event_id")
+  taskId      String   @map("task_id")
+  eventType   String   @map("event_type")
+  processedAt DateTime @default(now()) @map("processed_at")
+
+  task Task @relation(fields: [taskId], references: [id])
+
+  @@index([taskId], name: "idx_processed_event_task")
+  @@map("processed_events")
+}
+
+// ============================================================
+// Integration Tables
+// ============================================================
+
+// Transactional outbox for reliable inter-engine event delivery
+model OutboxEvent {
+  id            String   @id @default(uuid())
+  eventType     String   @map("event_type")
+  aggregateId   String   @map("aggregate_id")
+  aggregateType String   @map("aggregate_type")
+  payload       Json
+  status        OutboxStatus @default(PENDING)
+  attempts      Int      @default(0)
+  processedAt   DateTime? @map("processed_at")
+  error         String?
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  @@index([status, createdAt], name: "idx_outbox_pending")
+  @@map("outbox_events")
+}
+
+enum OutboxStatus {
+  PENDING
+  PROCESSING
+  PUBLISHED
+  FAILED
+}

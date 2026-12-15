@@ -1,0 +1,14 @@
+{
+  "name": "@distributed-job-system/shared",
+  "version": "1.0.0",
+  "description": "Shared contracts and types for Distributed Job Queue System",
+  "main": "dist/types/index.js",
+  "types": "dist/types/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc -w"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  }
+}
